@@ -15,10 +15,10 @@ namespace FieldsOfSalt.Items
 {
 	public class ItemPondTemplate : Item
 	{
-		private WorldInteraction[] interactHelp = new WorldInteraction[] { new WorldInteraction() {
+		private static readonly WorldInteraction[] interactionHelp = [new() {
 			MouseButton = EnumMouseButton.Right,
 			ActionLangCode = "fieldsofsalt:template-selectcorners"
-		}};
+		}];
 
 		private ItemStack mainBlock = null;
 		private ItemStack surrogateBlock = null;
@@ -92,18 +92,48 @@ namespace FieldsOfSalt.Items
 					if(templateInvalid) return;
 
 					var blockSel = byPlayer.CurrentBlockSelection;
-					int sx = Math.Abs(blockSel.Position.X - x.Value) + 1;
-					int sz = Math.Abs(blockSel.Position.Z - z.Value) + 1;
-					int color;
-					if(sx < 5 || sz < 5 || sx > template.MaxSize || sz > template.MaxSize || (sx & 1) == 0 || (sz & 1) == 0)
+					var fromPos = new BlockPos(
+						Math.Min(x.Value, blockSel.Position.X),
+						y.Value,
+						Math.Min(z.Value, blockSel.Position.Z),
+						blockSel.Position.dimension
+					);
+					var toPos = new BlockPos(
+						Math.Max(x.Value, blockSel.Position.X),
+						y.Value,
+						Math.Max(z.Value, blockSel.Position.Z),
+						blockSel.Position.dimension
+					);
+
+					bool isValid = false;
+					bool update = true;
+					var newRange = $"{fromPos}/{toPos}";
+					if(inSlot.Itemstack.TempAttributes.GetString("fieldsofsalt:tmp-range") == newRange
+						&& capi.ElapsedMilliseconds < inSlot.Itemstack.TempAttributes.GetLong("fieldsofsalt:tmp-time"))
 					{
-						color = ColorUtil.ColorFromRgba(223, 63, 0, 63);
+						isValid = inSlot.Itemstack.TempAttributes.GetBool("fieldsofsalt:tmp-valid");
+						update = false;
 					}
-					else
+					if(update)
+					{
+						isValid = ValidateStructure(fromPos, toPos, byPlayer, out _);
+						inSlot.Itemstack.TempAttributes.SetString("fieldsofsalt:tmp-range", newRange);
+						inSlot.Itemstack.TempAttributes.SetBool("fieldsofsalt:tmp-valid", isValid);
+						inSlot.Itemstack.TempAttributes.SetLong("fieldsofsalt:tmp-time", capi.ElapsedMilliseconds + 1000);
+					}
+
+					int color;
+					if(isValid)
 					{
 						color = ColorUtil.ColorFromRgba(63, 223, 0, 63);
 					}
+					else
+					{
+						color = ColorUtil.ColorFromRgba(223, 63, 0, 63);
+					}
 
+					int sx = Math.Abs(blockSel.Position.X - x.Value) + 1;
+					int sz = Math.Abs(blockSel.Position.Z - z.Value) + 1;
 					mod.TemplateAreaRenderer.RenderFrameNext(new Vec3d(
 						blockSel.Position.X * 0.5 + x.Value * 0.5 + 0.5,
 						y.Value + 0.5,
@@ -120,34 +150,48 @@ namespace FieldsOfSalt.Items
 
 		public override WorldInteraction[] GetHeldInteractionHelp(ItemSlot inSlot)
 		{
-			return interactHelp;
+			return interactionHelp;
 		}
 
 		private void TryCreateStructure(BlockPos fromPos, BlockPos toPos, IServerPlayer player)
 		{
+			if(ValidateStructure(fromPos, toPos, player, out var message))
+			{
+				BlockEntityPond.CreateStructure(api.World, fromPos, toPos, mainBlock, surrogateBlock);
+			}
+			else
+			{
+				if(player != null) (api as ICoreServerAPI).SendIngameError(player, "fieldsofsalt:template-invalidbottom");
+			}
+		}
+
+		private bool ValidateStructure(BlockPos fromPos, BlockPos toPos, IPlayer player, out string message)
+		{
 			if(toPos.X - fromPos.X < 4 || toPos.Z - fromPos.Z < 4)// to(4)-from(0) = 4
 			{
-				if(player != null) (api as ICoreServerAPI).SendIngameError(player, "fieldsofsalt:template-toosmall");
-				return;
+				message = "fieldsofsalt:template-toosmall";
+				return false;
 			}
 			if((toPos.X - fromPos.X + 1) > template.MaxSize || (toPos.Z - fromPos.Z + 1) > template.MaxSize)
 			{
-				if(player != null) (api as ICoreServerAPI).SendIngameError(player, "fieldsofsalt:template-toobig");
-				return;
+				message = "fieldsofsalt:template-toobig";
+				return false;
 			}
 			if(((toPos.X - fromPos.X) & 1) != 0 || ((toPos.Z - fromPos.Z) & 1) != 0)
 			{
-				if(player != null) (api as ICoreServerAPI).SendIngameError(player, "fieldsofsalt:template-oddsides");
-				return;
+				message = "fieldsofsalt:template-oddsides";
+				return false;
 			}
 
+			string msg = null;
 			var claims = api.World.Claims;
-			var accessor = api.World.GetLockFreeBlockAccessor();
+			var accessor = api.World.BlockAccessor;
 			bool isInvalid = BlockEntityPond.IterateStructureBlocks(fromPos, toPos,
-				(tmpPos, face) => CheckBorderInvalid(accessor, claims, tmpPos, face, player),
+				(tmpPos, face) => CheckBorderInvalid(accessor, claims, tmpPos, face, player, out msg),
 				tmpPos => {
 					if(player != null && !claims.TryAccess(player, tmpPos, EnumBlockAccessFlags.BuildOrBreak))
 					{
+						msg = "placefailure-claimed";
 						return true;
 					}
 
@@ -156,22 +200,24 @@ namespace FieldsOfSalt.Items
 					{
 						return false;
 					}
-					if(player != null) (api as ICoreServerAPI).SendIngameError(player, "fieldsofsalt:template-invalidbottom");
+
+					msg = "fieldsofsalt:template-invalidbottom";
 					return true;
 				}
 			);
-			if(isInvalid) return;
-
-			BlockEntityPond.CreateStructure(api.World, fromPos, toPos, mainBlock, surrogateBlock);
+			message = msg;
+			return !isInvalid;
 		}
 
-		private bool CheckBorderInvalid(IBlockAccessor accessor, ILandClaimAPI claims, BlockPos pos, BlockFacing facing, IServerPlayer player)
+		private bool CheckBorderInvalid(IBlockAccessor accessor, ILandClaimAPI claims, BlockPos pos, BlockFacing facing, IPlayer player, out string message)
 		{
 			if(player != null && !claims.TryAccess(player, pos, EnumBlockAccessFlags.BuildOrBreak))
 			{
+				message = "placefailure-claimed";
 				return true;
 			}
 
+			message = null;
 			var block = accessor.GetBlock(pos);
 			if(!template.Border.BlockVariants.Contains(block.Id))
 			{
@@ -183,7 +229,7 @@ namespace FieldsOfSalt.Items
 				{
 					return false;
 				}
-				if(player != null) (api as ICoreServerAPI).SendIngameError(player, "fieldsofsalt:template-invalidborder");
+				message = "fieldsofsalt:template-invalidborder";
 				return true;
 			}
 			return false;
